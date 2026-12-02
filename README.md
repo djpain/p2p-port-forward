@@ -1,146 +1,57 @@
-# p2p-port-forward
+# p2p-port-forward: Unraid dual-client fork
 
-A lightweight unRAID User Script that keeps a NAT-PMP port forward open for a torrent client (such as qBittorrent) running behind unRAID's built-in WireGuard VPN. Tested with ProtonVPN and `linuxserver/qbittorrent`. No Gluetun or custom VPN containers required.
-
-Maintained by [sombreserotonin](https://github.com/sombreserotonin), with thanks to [the-ephus](https://github.com/the-ephus) for the original guide and script. Issues and pull requests are welcome.
-
----
-
-## Features
-
-- Requests a forwarded port from your VPN over NAT-PMP every 45 seconds
-- Sets qBittorrent's listening port to the forwarded port, and adds the firewall rules that send incoming traffic to it, whenever the port changes
-- Reinstalls `natpmpc` inside the container automatically, including after image updates recreate the container
-- Waits for the container if it isn't running, instead of giving up
-- Only one copy runs at a time, so an array restart can't start a duplicate
-- Timeouts on every Docker call, so a stuck request can't stall the loop
-- Checks both the TCP and the UDP mapping
-- Keeps its log in RAM and clears it once it passes 5 MB
-
----
+A User Scripts job for each torrent client, sharing one Unraid WireGuard tunnel. Each job renews its own Proton NAT-PMP TCP/UDP lease, sets its client's peer port to the assigned public port, and installs tunnel-only Docker forwarding rules. This fork adds Transmission support to [sombreserotonin/p2p-port-forward](https://github.com/sombreserotonin/p2p-port-forward).
 
 ## Requirements
 
-- **ProtonVPN paid plan** (or another VPN that supports NAT-PMP port forwarding)
-- **qBittorrent in an Alpine-based container** such as `linuxserver/qbittorrent` (`natpmpc` and `curl` are installed with `apk`)
-- **User Scripts** plugin
-- **unRAID 6.12+** (built-in WireGuard)
-
----
+- Unraid with native WireGuard and Docker using the iptables backend (`DOCKER-USER` chain), plus the User Scripts plugin.
+- A paid Proton VPN account and a WireGuard config for a P2P server with NAT-PMP enabled.
+- A qBittorrent container with `curl` and a Transmission container with a `transmission-remote` compatible with its daemon. The LinuxServer images are the intended starting point. Both need `natpmpc` (libnatpmp 20230423 or newer); the script installs missing Alpine packages as root if needed.
 
 ## Setup
 
-### Step 1: Get a WireGuard config from ProtonVPN
+1. Import the Proton configuration into Unraid Settings → VPN Manager. Use **VPN tunneled access for Docker**, activate the tunnel, and optionally enable Autostart. Note the tunnel name (usually `wg0`). Proton's NAT-PMP gateway is `10.2.0.1`.
+2. Set both containers' Network Type to **Custom: wg0**, or your actual tunnel name. Do not attach them to another Docker network. Use distinct, unused host peer-port slots: `6881` for qBittorrent and `51413` for Transmission (TCP and UDP for each). If publishing peer ports in the Unraid Docker templates, use these fixed host numbers; do not try to publish a new port every time Proton issues a lease. Never forward the WebUIs on your router or use their ports as the peer-port slots.
+3. In qBittorrent, turn off **Use UPnP / NAT-PMP port forwarding**, and turn on **WebUI → Bypass authentication for clients on localhost**. Preserve normal WebUI authentication for other addresses. In Transmission, turn off automatic port forwarding and random peer port on startup; allow local RPC from `127.0.0.1`. Keep existing Transmission RPC auth enabled if configured (see below).
+4. If upgrading, abort and unschedule the original script first. It doesn't clean up its broader firewall rules on exit. If it previously installed rules, schedule a reboot of Unraid before enabling this fork to clear those runtime rules. The fork's normal exit removes its own rules.
+5. Create two jobs in **Settings → User Scripts**. Paste the contents of [p2p-port-forward-script.sh](p2p-port-forward-script.sh) into each job. Immediately below `#!/bin/bash`, insert the corresponding snippet and adjust the container names, tunnel, and **internal** WebUI ports to match your setup:
 
-1. Log in to your ProtonVPN account on the web.
-2. Go to **Downloads** > **WireGuard configuration**.
-3. Choose a **P2P-enabled server** and turn **NAT-PMP** on.
-4. Download the `.conf` file.
+   **qBittorrent**
 
-### Step 2: Import it into unRAID
+   ```bash
+   CLIENT_TYPE=qbittorrent
+   CONTAINER=qbittorrent
+   WGINTERFACE=wg0
+   LISTENING_PORT=6881
+   WEBUI_PORT=8080
+   ```
 
-1. Go to **Settings** > **VPN Manager** and click **Import Tunnel**.
-2. Upload the `.conf` file.
-3. Switch to **Advanced** view and remove any `#` from the **Peer Name**.
-4. Note the **Local tunnel network pool** (for example `10.2.0.0`) and change the last number to `1` (`10.2.0.1`). This is `WGTUNNEL` in the script.
-5. Click **Apply**, set the tunnel to **Active** and turn on **Autostart**.
+   **Transmission**
 
-### Step 3: Put the torrent container on the tunnel
+   ```bash
+   CLIENT_TYPE=transmission
+   CONTAINER=transmission
+   WGINTERFACE=wg0
+   LISTENING_PORT=51413
+   WEBUI_PORT=9091
+   # TRANSMISSION_NETRC=/config/rpc.netrc
+   ```
 
-1. In the **Docker** tab, edit your torrent container.
-2. Set **Network Type** to `Custom: wg0` (or your tunnel's name). Keep the torrent port mapped as `6881` (or match `LISTENING_PORT` in the script), and apply.
-3. In qBittorrent, go to **Settings** > **Connection** and untick **Use UPnP / NAT-PMP port forwarding**. Don't set the listening port: the script changes it itself.
-4. In qBittorrent, go to **Settings** > **WebUI** and tick **Bypass authentication for clients on localhost**. The script uses this to set the listening port.
+   For an authenticated Transmission RPC, set `TRANSMISSION_NETRC` to a file readable by `transmission-remote` **inside** the container. For example, create `/config/rpc.netrc` on the existing appdata mount with permissions `0600` and a line in the format `machine 127.0.0.1 login YOUR_RPC_USER password YOUR_RPC_PASSWORD`. Don't paste your credentials into the User Script, this repository, or a support log. If you set a custom Transmission RPC URL path, this version assumes the default `/transmission/rpc`.
+6. Select **Run in Background** for both jobs. Wait for both logs to show a `VPN lease active` line, with two **different** public ports. When verified, schedule both jobs **At Startup of Array**.
 
-### Step 4: Add the script
+## Verify before resuming downloads
 
-1. Go to **Plugins** > **User Scripts** and click **Add New Script** (for example `p2p-port-forward`).
-2. Paste in the contents of [`p2p-port-forward-script.sh`](p2p-port-forward-script.sh).
-3. Adjust the settings at the top:
+- Check each container exits through Proton, not your ISP, and loses internet access when the tunnel is taken down. This script opens ingress; it does not implement an egress kill switch.
+- Follow the logs (substitute your exact names): `tail -f /var/log/natpmp_forward_qbittorrent.log /var/log/natpmp_forward_transmission.log`. Confirm each client's displayed peer port equals its own reported public port across several renewal cycles.
+- While both clients are listening, check each public TCP port from outside the tunnel, against its VPN exit IPv4 address. A leased port or a matching UI setting alone does not confirm reachability. A TCP probe does not verify UDP.
+- If TCP and UDP get different public port numbers or Proton echoes the wrong internal port, that job declines to forward and retries. Check the NAT-PMP output and verify both jobs are using different `LISTENING_PORT` values and the same intended tunnel. `iptables -t nat -S PREROUTING` and `iptables -S DOCKER-USER` show the tagged rules.
 
-    ```bash
-    CONTAINER="qbittorrent"
-    LISTENING_PORT="6881"
-    WEBUI_PORT="8080"
-    WGTUNNEL="10.2.0.1"
-    LOGFILE="/var/log/natpmp_forward.log"
-    LOG_MAX_BYTES=5000000
-    INTERVAL=45
-    ```
+## How it works
 
-    Keep `INTERVAL` below 60: Proton's mappings last 60 seconds and must be renewed before then. The script checks these settings when it starts and stops with an `ERROR:` line if one is invalid.
+The two clients use distinct internal ports in their NAT-PMP requests, so Proton can distinguish the leases even when both requests traverse the same tunnel. Each client must listen on the assigned public port, not the fixed internal port, so it can announce the right port to peers. The fork rewrites incoming traffic addressed to the fixed port on WireGuard ingress to the assigned peer port at the correct container IP. Renewal attempts start 35 seconds apart by default for a 60-second lease. If a job cannot validate a lease or confirm its peer port, it removes its tagged rules and retries; it does not change Docker's own rules.
 
-    Each setting can also be set as an environment variable instead of editing the file, for example `CONTAINER=transmission`. To forward ports for two containers, add a second User Script with a different `CONTAINER`, `LISTENING_PORT` and `LOGFILE`.
-
-4. Click **Save Changes** and set the schedule to **At Startup of Array**.
-5. Click **Run in Background** to start it now, or restart the array.
-
----
-
-## Verifying
-
-1. Watch the log:
-
-    ```bash
-    tail -f /var/log/natpmp_forward.log
-    ```
-
-2. Within about a minute you should see:
-
-    ```
-    VPN port mapped successfully: 54321 to 6881
-    Firewall rules set: 6881 to 172.31.200.2:54321
-    qBittorrent listening port changed from 6881 to 54321
-    ```
-
-    The last two lines only appear when the port changes.
-
-3. Within about five minutes, qBittorrent's status bar should change from an orange flame (firewalled) to a green globe (connectable).
-
----
-
-## Troubleshooting
-
-| Log message | Meaning |
-|---|---|
-| `ERROR: ...` | A setting at the top of the script is invalid. Fix it and run the script again. |
-| `Container 'qbittorrent' is NOT running.` | The container is stopped or restarting. The script keeps checking. |
-| `Container 'qbittorrent' not found, or Docker isn't ready yet.` | Normal for a minute after the array starts. If it keeps appearing, `CONTAINER` doesn't match any name in the list it prints. |
-| `natpmpc not found, installing...` | The container was recreated (usually an image update). It is reinstalled automatically. |
-| `natpmpc install failed.` | `apk` couldn't download the package, usually because the container has no DNS or internet access over the tunnel. The script retries every loop. |
-| `natpmpc not found and '...' is not Alpine-based` | The container image has no `apk`. Use an Alpine-based image such as `linuxserver/qbittorrent`. |
-| `natpmpc timed out after 30 seconds` | The VPN gateway didn't answer. Check the tunnel is up and `WGTUNNEL` is correct. |
-| `Failed to map port (TCP: ..., UDP: ...)` | The VPN didn't grant a port. Check that the tunnel is active, the server supports P2P and NAT-PMP was turned on in the config. |
-| `Could not read qBittorrent's settings.` | The WebUI API didn't answer. Check `WEBUI_PORT` and tick **Bypass authentication for clients on localhost** in qBittorrent's WebUI settings. |
-| `Could not set qBittorrent's listening port` | qBittorrent rejected the change. The HTTP code in the message says why (`403` means the localhost bypass is off). |
-| `Could not find the IP address of '...'` | The container has no network IP, usually because its Network Type is `Host`. Use `Custom: wg0`. |
-| `Could not add the firewall rules.` | `iptables` failed. The error is in the log just above this line. |
-| `Another copy is already running. Exiting.` | The script is already running. Abort it in User Scripts first if you want to restart it. |
-
----
-
-## How the forwarding works
-
-Proton gives you a public port (for example 54321) and sends incoming traffic for it to port `LISTENING_PORT` (6881) on the tunnel address. Three things are needed for it to reach qBittorrent:
-
-1. qBittorrent must listen on 54321, because that's the port it tells peers to connect to.
-2. Docker's port mapping sends 6881 to the container's 6881, so the script adds its own rule ahead of it that sends 6881 to the container's 54321.
-3. Docker drops traffic to container ports it didn't publish, so the script allows 54321 in the `DOCKER-USER` chain.
-
-The script's rules are tagged with the comment `p2p-port-forward:<container>` and replaced when the port or the container's IP changes. Docker's own rules are not changed. To see them:
-
-```bash
-iptables -t nat -S DOCKER | grep p2p-port-forward; iptables -S DOCKER-USER | grep p2p-port-forward
-```
-
----
-
-## Upgrading from v0.2.0, v0.3.0 or v0.3.1
-
-1. In User Scripts, edit the script, paste the new version over the old one and save.
-2. Coming from v0.2.0: if you copied your old settings across, replace `LOG_RETENTION_DAY=3` with `LOG_MAX_BYTES=5000000`.
-3. In qBittorrent, tick **Settings** > **WebUI** > **Bypass authentication for clients on localhost**.
-4. Click **Abort Script**, then **Run in Background**.
+Local test command: `python3 -m unittest discover -s tests -v`. Tests exercise the Bash script with fake Docker, NAT-PMP, RPC responses, and firewall tools. Live ingress on Unraid/Proton still needs to be verified.
 
 ---
 
